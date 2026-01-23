@@ -15,6 +15,7 @@ export interface IMessage {
 export interface IChatHistory extends Document {
   userId: string;
   title: string;
+  summary?: string;
   messages: IMessage[];
   createdAt: Date;
   updatedAt: Date;
@@ -55,6 +56,10 @@ const ChatHistorySchema = new Schema<IChatHistory>(
       type: String,
       required: true,
     },
+    summary: {
+      type: String,
+      default: '',
+    },
     messages: [MessageSchema],
   },
   {
@@ -64,5 +69,8 @@ const ChatHistorySchema = new Schema<IChatHistory>(
 
 // Indexes
 ChatHistorySchema.index({ userId: 1, createdAt: -1 });
+
+// TTL Index for auto-cleanup after 30 days of inactivity (updatedAt)
+ChatHistorySchema.index({ updatedAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 export const ChatHistory = mongoose.model<IChatHistory>('ChatHistory', ChatHistorySchema);

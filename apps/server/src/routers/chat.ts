@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { TRPCError } from '@trpc/server';
 import { ChatHistory } from '../db/models/ChatHistory';
 import { performRAGQuery, performRAGQueryStream } from '../services/rag-service';
+import { MemoryService } from '../services/memory-service';
 import { observable } from '@trpc/server/observable';
 import { emitChatCompleted } from '../services/websocket';
 
@@ -15,6 +16,7 @@ export const chatRouter = router({
         userId: ctx.userId,
         title: input.title || 'New Chat',
         messages: [],
+        summary: '',
       });
 
       return {
@@ -28,7 +30,7 @@ export const chatRouter = router({
   list: protectedProcedure.query(async ({ ctx }) => {
     const chats = await ChatHistory.find({ userId: ctx.userId })
       .sort({ updatedAt: -1 })
-      .select('_id title createdAt updatedAt messages');
+      .select('_id title createdAt updatedAt messages summary');
 
     return chats.map((chat) => ({
       id: chat._id.toString(),
@@ -58,6 +60,7 @@ export const chatRouter = router({
       id: chat._id.toString(),
       title: chat.title,
       messages: chat.messages,
+      summary: chat.summary,
       createdAt: chat.createdAt,
       updatedAt: chat.updatedAt,
     };
@@ -74,29 +77,18 @@ export const chatRouter = router({
       })
     )
     .mutation(async ({ input, ctx }) => {
-      const chat = await ChatHistory.findOne({
-        _id: input.chatId,
-        userId: ctx.userId,
-      });
-
-      if (!chat) {
+      // Optimized: Get context via MemoryService (summary + recent messages)
+      let contextData;
+      try {
+        contextData = await MemoryService.getChatContext(input.chatId, ctx.userId!);
+      } catch {
         throw new TRPCError({
           code: 'NOT_FOUND',
           message: 'Chat not found',
         });
       }
 
-      // Add user message
-      chat.messages.push({
-        role: 'user',
-        content: input.message,
-        timestamp: new Date(),
-      });
-
-      // Get recent chat history (last 10 messages excluding current)
-      const recentHistory = chat.messages
-        .slice(-11, -1)
-        .map((msg) => ({ role: msg.role, content: msg.content }));
+      const { summary, recentMessages } = contextData;
 
       // Get RAG response
       const response = await performRAGQuery(
@@ -104,12 +96,19 @@ export const chatRouter = router({
         ctx.userId!,
         input.topK,
         input.documentIds,
-        recentHistory
+        recentMessages,
+        summary
       );
 
-      // Add assistant message
-      chat.messages.push({
-        role: 'assistant',
+      // Prepare messages to save
+      const userMsg = {
+        role: 'user' as const,
+        content: input.message,
+        timestamp: new Date(),
+      };
+
+      const assistantMsg = {
+        role: 'assistant' as const,
         content: response.answer,
         sources: response.sources.map((s) => ({
           documentId: s.metadata?.documentId || 'unknown',
@@ -118,9 +117,16 @@ export const chatRouter = router({
           score: s.score || 0,
         })),
         timestamp: new Date(),
-      });
+      };
 
-      await chat.save();
+      // Efficient update: push messages without loading full document
+      await ChatHistory.updateOne(
+        { _id: input.chatId },
+        { $push: { messages: { $each: [userMsg, assistantMsg] } } }
+      );
+
+      // Update summary in background
+      MemoryService.updateChatSummary(input.chatId, ctx.userId!).catch(console.error);
 
       // Emit WebSocket notification
       emitChatCompleted(ctx.userId!, {
@@ -149,33 +155,28 @@ export const chatRouter = router({
       return observable<{ type: string; data: unknown }>((emit) => {
         (async () => {
           try {
-            const chat = await ChatHistory.findOne({
-              _id: input.chatId,
-              userId: ctx.userId,
-            });
-
-            if (!chat) {
-              emit.error(
-                new TRPCError({
-                  code: 'NOT_FOUND',
-                  message: 'Chat not found',
-                })
-              );
+            // Optimized: Get context via MemoryService
+            let contextData;
+            try {
+              contextData = await MemoryService.getChatContext(input.chatId, ctx.userId!);
+            } catch {
+              emit.error(new TRPCError({ code: 'NOT_FOUND', message: 'Chat not found' }));
               return;
             }
 
-            // Add user message
-            chat.messages.push({
-              role: 'user',
+            const { summary, recentMessages } = contextData;
+
+            // Save user message first
+            const userMsg = {
+              role: 'user' as const,
               content: input.message,
               timestamp: new Date(),
-            });
-            await chat.save();
-
-            // Get recent chat history (last 10 messages excluding current)
-            const recentHistory = chat.messages
-              .slice(-11, -1)
-              .map((msg) => ({ role: msg.role, content: msg.content }));
+            };
+            
+            await ChatHistory.updateOne(
+              { _id: input.chatId },
+              { $push: { messages: userMsg } }
+            );
 
             // Get streaming response
             const { stream, sources } = await performRAGQueryStream(
@@ -183,7 +184,8 @@ export const chatRouter = router({
               ctx.userId!,
               input.topK,
               input.documentIds,
-              recentHistory
+              recentMessages,
+              summary
             );
 
             if (!stream) {
@@ -213,8 +215,8 @@ export const chatRouter = router({
             }
 
             // Save complete answer to chat history
-            chat.messages.push({
-              role: 'assistant',
+            const assistantMsg = {
+              role: 'assistant' as const,
               content: fullAnswer,
               sources: sources.map((s) => ({
                 documentId: s.metadata?.documentId || 'unknown',
@@ -223,8 +225,15 @@ export const chatRouter = router({
                 score: s.score || 0,
               })),
               timestamp: new Date(),
-            });
-            await chat.save();
+            };
+
+            await ChatHistory.updateOne(
+              { _id: input.chatId },
+              { $push: { messages: assistantMsg } }
+            );
+
+            // Update summary in background
+            MemoryService.updateChatSummary(input.chatId, ctx.userId!).catch(console.error);
 
             emit.next({
               type: 'complete',
@@ -245,6 +254,7 @@ export const chatRouter = router({
         })();
       });
     }),
+
 
   // Delete chat
   delete: protectedProcedure
